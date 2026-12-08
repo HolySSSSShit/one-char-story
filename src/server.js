@@ -10,13 +10,14 @@ import {openDatabase} from './database.js';
 import {loadConfig} from './config.js';
 import {dispatchAction,playerSession,readSnapshot,forPlayer} from './game-service.js';
 import {roomAccess,roomList,createRoom,joinRoom,updateRoom,siteSettings,isAdmin} from './rooms.js';
+import {publicSite} from './site-settings.js';
 
 const security={
  'X-Content-Type-Options':'nosniff', 'Referrer-Policy':'same-origin',
  'Content-Security-Policy':"default-src 'self'; script-src 'self'; style-src 'self'; connect-src 'self' wss: ws:; img-src 'self' data: blob:; base-uri 'none'; frame-ancestors 'self' https://modelscope.cn https://www.modelscope.cn; form-action 'self'"
 };
 const assetTypes={'.html':'text/html; charset=utf-8','.js':'text/javascript; charset=utf-8','.css':'text/css; charset=utf-8','.txt':'text/plain; charset=utf-8'};
-const files={'/':'index.html','/index.html':'index.html','/room.html':'room.html','/lobby.js':'lobby.js','/god':'god.html','/god.html':'god.html','/god.js':'god.js','/app.js':'app.js','/style.css':'style.css','/share-image.js':'share-image.js','/qr-code.js':'qr-code.js','/qr-code-licenses.txt':'qr-code-licenses.txt'};
+const files={'/':'index.html','/index.html':'index.html','/room.html':'room.html','/lobby.js':'lobby.js','/branding.js':'branding.js','/god':'god.html','/god.html':'god.html','/god.js':'god.js','/app.js':'app.js','/style.css':'style.css','/share-image.js':'share-image.js','/qr-code.js':'qr-code.js','/qr-code-licenses.txt':'qr-code-licenses.txt'};
 const routes={'/api/state':'/state','/api/turn':'/turn','/api/title':'/title','/api/god/new':'/new','/api/rooms/new':'/room-new','/api/god/append':'/append','/api/god/settings':'/settings'};
 const roomRoutes={'/api/rooms':'list','/api/rooms/create':'create','/api/rooms/join':'join','/api/rooms/settings':'roomSettings','/api/god/overview':'overview','/api/god/site':'siteSettings','/api/god/history':'history'};
 function jsonResponse(body,status){return new Response(JSON.stringify(body),{status,headers:{'Content-Type':'application/json; charset=utf-8','Cache-Control':'no-store'}})}
@@ -62,6 +63,7 @@ export function createGameServer(config){
    if(!req.url?.startsWith('/')||req.url.startsWith('//')){await send(jsonResponse({message:'请求地址无效。'},400),res);return}
    const url=new URL(req.url,origin);
    if(url.pathname==='/healthz'&&req.method==='GET'){const ok=!persistence.lastError;await send(jsonResponse({ok,requiresImport:needsImport()},ok?200:503),res);return}
+   if(url.pathname==='/api/site'&&req.method==='GET'){await enqueue(async()=>{await persistence.save(db);await send(jsonResponse(publicSite(env),200),res)});return}
    if(!url.pathname.startsWith('/api/')){
     if(!['GET','HEAD'].includes(req.method)){await send(jsonResponse({message:'请求方法不正确。'},405),res);return}
     const roomPage=/^\/(?:room|invite)\/[A-Za-z0-9_-]{1,80}$/.test(url.pathname);

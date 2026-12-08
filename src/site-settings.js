@@ -8,6 +8,8 @@ export const settingFields=[
  ['defaultCooldownSeconds','默认提交间隔（秒）','number',3,0,60],['maxCooldownSeconds','房主可选提交间隔上限（秒）','number',60,0,60],
  ['defaultAllowConsecutive','默认允许自己连续接','boolean',false],['defaultAutoNext','默认写满后自动下一篇','boolean',false],
  ['namingEnabled','允许为写满的文章题名','boolean',true],['titleMaxChars','题名最多字数','number',20,1,80],
+ ['commentsEnabled','允许评论与点赞','boolean',true],['commentMaxChars','每条评论最多字数','number',200,10,1000],
+ ['commentCooldownSeconds','评论发送间隔（秒）','number',5,0,60],['commentsPerStoryLimit','每篇评论数量上限（含收起）','number',1000,10,10000],
  ['shareChunkSize','分享片段字数','number',50,10,500],['extraBlockedWords','额外屏蔽词（每行一个）','text','',0,4000]
 ].map(([key,label,type,value,min,max])=>({key,label,type,value,min,max}));
 export const defaults=Object.fromEntries(settingFields.map(f=>[f.key,f.value]));

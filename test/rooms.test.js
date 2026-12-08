@@ -1,0 +1,62 @@
+import {test} from 'node:test';
+import assert from 'node:assert/strict';
+import {mkdtempSync,rmSync,readFileSync} from 'node:fs';
+import {tmpdir} from 'node:os';
+import {join,resolve,dirname,basename} from 'node:path';
+import {randomBytes,createHash} from 'node:crypto';
+import {DatabaseSync} from 'node:sqlite';
+import {WebSocket} from 'ws';
+import {createGameServer} from '../src/server.js';
+const config=dir=>({origin:'http://room.test',host:'127.0.0.1',port:0,dbFile:join(dir,'runtime/game.sqlite'),snapshotDir:join(dir,'persist'),adminKey:randomBytes(24).toString('hex'),sessionSecret:randomBytes(32).toString('hex')});
+function clean(dir){const p=resolve(dir);if(dirname(p)!==resolve(tmpdir())||!basename(p).startsWith('relay-rooms-test-'))throw Error('Unsafe cleanup');rmSync(p,{recursive:true,force:true})}
+function browser(base,cfg,cookie=''){return {get cookie(){return cookie},async api(path='/api/rooms',body,admin=false){const headers={Cookie:cookie};if(body!==undefined){headers.Origin=cfg.origin;headers['Content-Type']='application/json'}if(admin)headers['X-Admin-Key']=cfg.adminKey;const r=await fetch(base+path,{method:body===undefined?'GET':'POST',headers,body:body===undefined?undefined:JSON.stringify(body)});if(r.headers.get('set-cookie'))cookie=r.headers.get('set-cookie').split(';')[0];return {status:r.status,body:await r.json()}}}}
+const newRoom=(extra={})=>({requestId:crypto.randomUUID(),title:'装备掉落办公室',topic:'工资改为装备掉落之后',visibility:'private',totalChars:20,maxChars:5,cooldownSeconds:0,allowConsecutive:false,autoNext:false,...extra});
+const turn=(state,char)=>({requestId:crypto.randomUUID(),roomId:state.room.id,gameId:state.game.id,version:state.game.count,char});
+async function socket(base,cfg,cookie,room){const messages=[],ws=new WebSocket(base.replace('http','ws')+'/api/ws?room='+room,{headers:{Origin:cfg.origin,Cookie:cookie}});ws.on('message',raw=>{if(raw.toString()!=='pong')messages.push(JSON.parse(raw.toString()))});await new Promise((ok,no)=>{ws.once('open',ok);ws.once('error',no)});return {ws,messages}}
+async function waitFor(fn){const end=Date.now()+3000;while(!fn()){if(Date.now()>end)throw Error('Timed out');await new Promise(r=>setTimeout(r,10))}}
+
+test('private rooms require membership across HTTP, mutations and WebSocket; shares and broadcasts stay scoped',async()=>{
+ const dir=mkdtempSync(join(tmpdir(),'relay-rooms-test-')),cfg=config(dir);let app,aSocket,bSocket;
+ try{app=createGameServer(cfg);const addr=await app.listen(),base='http://127.0.0.1:'+addr.port,A=browser(base,cfg),B=browser(base,cfg),C=browser(base,cfg);await A.api();await B.api();await C.api();
+  const payload=newRoom({opening:'工资没了。'}),created=await A.api('/api/rooms/create',payload);assert.equal(created.status,200,JSON.stringify(created.body));const room=created.body.room;assert.match(room.invitePath,/^\/invite\/[A-Za-z0-9_-]{32}$/);assert.equal((await A.api('/api/rooms/create',payload)).body.duplicate,true);
+  const publicList=await B.api();assert(!JSON.stringify(publicList.body).includes(room.id));assert(!JSON.stringify(publicList.body).includes(payload.title));assert(!JSON.stringify(publicList.body).includes(room.invitePath));
+  assert.equal((await B.api('/api/state?room='+room.id)).status,403);assert.equal((await B.api('/api/rooms/join',{roomId:room.id})).status,404);assert.equal((await B.api('/api/rooms/join',{token:'guessed'})).status,404);
+  const state=(await A.api('/api/state?room='+room.id)).body;assert.equal(state.game.count,5);assert.equal(state.room.isOwner,true);assert.equal(state.room.invitePath,room.invitePath);assert.equal(state.canSubmit,false);assert(!Object.hasOwn(state,'_room'));assert(!Object.hasOwn(state,'lastPlayer'));
+  assert.equal((await B.api('/api/turn',turn(state,'拿宝箱'))).status,403);assert.equal((await B.api('/api/title',{roomId:room.id,gameId:state.game.id,title:'偷窥',requestId:crypto.randomUUID()})).status,403);
+  assert.equal((await B.api('/api/state?room=lobby&game='+state.game.id)).status,404);assert.equal((await B.api('/api/turn',{...turn(state,'拿宝箱'),roomId:'lobby'})).status,404);
+  await assert.rejects(socket(base,cfg,B.cookie,room.id),/403/);
+  assert.equal((await B.api('/api/state?room='+room.id,undefined,true)).status,200);assert.equal((await B.api()).body.joined.length,0,'admin viewing must not silently join');
+  assert.equal((await B.api('/api/rooms/join',{token:room.invitePath.split('/').pop()})).status,200);assert.equal((await B.api()).body.joined[0].id,room.id);
+  aSocket=await socket(base,cfg,B.cookie,room.id);bSocket=await socket(base,cfg,C.cookie,'lobby');const submitted=await B.api('/api/turn',turn(state,'掉了宝箱'));assert.equal(submitted.status,200);await waitFor(()=>aSocket.messages.some(m=>m.game?.count===9));assert(aSocket.messages.every(m=>m.room.id===room.id));assert(bSocket.messages.every(m=>m.room.id==='lobby'&&!m.game.text.includes('掉了宝箱')));
+  const edit={...room,roomId:room.id,totalChars:30,state:'paused',requestId:crypto.randomUUID()};assert.equal((await C.api('/api/rooms/settings',edit)).status,403);assert.equal((await A.api('/api/rooms/settings',edit)).status,200);assert.equal((await A.api('/api/rooms/settings',edit)).body.duplicate,true);assert.equal((await B.api('/api/turn',turn((await B.api('/api/state?room='+room.id)).body,'还想写'))).status,409);
+  await waitFor(()=>aSocket.messages.some(m=>m.room.state==='paused'&&m.game.capacity===30&&!m.canSubmit));assert.equal((await C.api('/api/god/history',{roomId:room.id})).status,401);const history=await C.api('/api/god/history',{roomId:room.id},true);assert.equal(history.status,200);assert.equal(history.body.games[0].id,state.game.id);
+  const overview=await A.api('/api/god/overview',{},true);assert.equal(overview.status,200);assert.equal(overview.body.statistics.rooms.total,2);assert.equal(overview.body.statistics.games.total,2);assert.equal(overview.body.statistics.turns.total,2);assert(overview.body.statistics.activeRooms>=1);assert(overview.body.all.some(r=>r.id===room.id));assert.equal((await A.api('/api/god/overview',{})).status,401);
+  const cookies=[A.cookie,B.cookie];aSocket.ws.terminate();bSocket.ws.terminate();await app.close();app=null;app=createGameServer({...cfg,dbFile:join(dir,'fresh/game.sqlite')});const addr2=await app.listen(),base2='http://127.0.0.1:'+addr2.port;const restored=await browser(base2,cfg,cookies[1]).api('/api/state?room='+room.id);assert.equal(restored.status,200);assert.equal(restored.body.room.state,'paused');assert.equal(restored.body.game.capacity,30);assert.equal(restored.body.game.text,'工资没了。掉了宝箱');assert.equal(restored.body.room.isOwner,false);assert.equal((await browser(base2,cfg,cookies[0]).api('/api/state?room='+room.id)).body.room.isOwner,true);
+ }finally{aSocket?.ws.terminate();bSocket?.ws.terminate();await app?.close();clean(dir)}
+});
+
+test('God defaults, bounds, maintenance, extra blocklist, naming and sharing apply without deploy',async()=>{
+ const dir=mkdtempSync(join(tmpdir(),'relay-rooms-test-')),cfg=config(dir);let app;
+ try{app=createGameServer(cfg);const addr=await app.listen(),base='http://127.0.0.1:'+addr.port,A=browser(base,cfg),B=browser(base,cfg);await A.api();await B.api();
+  let overview=(await A.api('/api/god/overview',{},true)).body;const initial=overview.configuration.site,values={...initial,createCooldownSeconds:0,defaultTotalChars:20,maxTotalChars:50,defaultMaxChars:4,maxMaxChars:4,defaultCooldownSeconds:0,defaultAllowConsecutive:true,shareChunkSize:10,titleMaxChars:5,extraBlockedWords:'测试禁语'};
+  const update={values,version:initial.version,requestId:crypto.randomUUID()};assert.equal((await B.api('/api/god/site',update)).status,401);assert.equal((await A.api('/api/god/site',update,true)).status,200);assert.equal((await A.api('/api/god/site',update,true)).body.duplicate,true);
+  const list=(await B.api()).body;assert.equal(list.site.defaultTotalChars,20);assert(!JSON.stringify(list).includes('测试禁语'));assert(!Object.hasOwn(list.site,'extraBlockedWords'));
+  assert.equal((await B.api('/api/rooms/create',newRoom({totalChars:60,maxChars:4}))).status,400);assert.equal((await B.api('/api/rooms/create',newRoom({totalChars:20,maxChars:5}))).status,400);
+  const p={requestId:crypto.randomUUID(),title:'小小公开房',topic:'来接剧情',visibility:'public'},r=await B.api('/api/rooms/create',p);assert.equal(r.status,200,JSON.stringify(r.body));const id=r.body.room.id;assert.equal(r.body.room.maxChars,4);assert.equal(r.body.room.allowConsecutive,true);assert.equal(r.body.room.totalChars,20);
+  let state=(await B.api('/api/state?room='+id)).body;assert.equal((await B.api('/api/turn',turn(state,'测试禁语'))).body.error,'BLOCKED');for(let i=0;i<5;i++){state=(await B.api('/api/state?room='+id)).body;assert.equal((await B.api('/api/turn',turn(state,'好好写字'))).status,200)}
+  state=(await B.api('/api/state?room='+id)).body;assert.equal(state.game.status,'closed');assert.equal(state.game.count,20);assert.equal(state.sharing.fragments.length,2);assert.equal(state.sharing.fragments[0].text,'好好写字好好写字好好');assert.equal(state.naming.id,state.game.id);assert.equal((await B.api('/api/title',{roomId:id,gameId:state.game.id,title:'超过五个字的标题',requestId:crypto.randomUUID()})).status,400);
+  assert.equal((await B.api('/api/title',{roomId:id,gameId:state.game.id,title:'正经标题',requestId:crypto.randomUUID()})).status,200);const lobby=(await A.api('/api/state')).body;assert.equal(lobby.game.count,0);assert.equal(lobby.settings.maxChars,10,'default changes do not rewrite old rooms');
+  overview=(await A.api('/api/god/overview',{},true)).body;const change={...overview.configuration.site,maintenance:true,roomCreationEnabled:false};assert.equal((await A.api('/api/god/site',{values:change,version:change.version,requestId:crypto.randomUUID()},true)).status,200);assert.equal((await A.api('/api/turn',turn(lobby,'停了吗'))).status,409);assert.equal((await A.api('/api/rooms/create',newRoom({maxChars:4}))).status,403);assert.equal((await A.api('/api/god/append',turn(lobby,'管理员可追加'),true)).status,200);
+  const cookie=B.cookie;await app.close();app=null;app=createGameServer({...cfg,dbFile:join(dir,'next/game.sqlite')});const addr2=await app.listen();const persisted=await browser('http://127.0.0.1:'+addr2.port,cfg,cookie).api();assert.equal(persisted.body.site.maintenance,true);assert.equal(persisted.body.created[0].id,id);
+ }finally{await app?.close();clean(dir)}
+});
+
+test('upgrade from four-migration production schema preserves every old game, turn, title and rule',async()=>{
+ const dir=mkdtempSync(join(tmpdir(),'relay-rooms-test-')),cfg=config(dir);let app;try{
+  const source=new DatabaseSync(join(dir,'old.sqlite'));source.exec('PRAGMA foreign_keys=ON;CREATE TABLE schema_migrations(name TEXT PRIMARY KEY,checksum TEXT NOT NULL,applied_at INTEGER NOT NULL)');
+  for(const name of ['0001_init.sql','0002_realtime_titles.sql','0003_contributions.sql','0004_settings.sql']){const sql=readFileSync(new URL('../migrations/'+name,import.meta.url),'utf8');source.exec(sql);source.prepare('INSERT INTO schema_migrations VALUES(?,?,?)').run(name,createHash('sha256').update(sql).digest('hex'),Date.now())}
+  source.prepare('INSERT INTO turns VALUES(?,?,?,?,?,?,?,?)').run('preserved-request','first-story',1,'原有文章。','original-player',1234,5,0);source.exec('UPDATE game_settings SET max_chars=7,cooldown_seconds=2');const oldGames=source.prepare('SELECT * FROM games').all(),oldTurns=source.prepare('SELECT rowid,* FROM turns').all();source.close();
+  app=createGameServer({...cfg,dbFile:join(dir,'old.sqlite')});await app.listen();const games=app.db.prepare('SELECT * FROM games').all().results;assert.equal(games.length,oldGames.length);for(let i=0;i<games.length;i++)for(const key of Object.keys(oldGames[i]))assert.equal(games[i][key],oldGames[i][key]);assert.deepEqual(app.db.prepare('SELECT rowid,* FROM turns').all().results,oldTurns);const lobby=app.db.prepare("SELECT * FROM rooms WHERE id='lobby'").first();assert.equal(lobby.max_chars,7);assert.equal(lobby.cooldown_seconds,2);assert.equal(lobby.auto_next,1);assert.equal(games[0].room_id,'lobby');assert.equal(app.db.prepare('SELECT count(*) n FROM schema_migrations').first().n,5);
+  await app.close();app=null;app=createGameServer({...cfg,dbFile:join(dir,'rebuilt/game.sqlite')});await app.listen();assert.equal(app.db.prepare("SELECT text FROM games WHERE id='first-story'").first().text,'原有文章。');assert.deepEqual(app.db.prepare('SELECT rowid,* FROM turns').all().results,oldTurns);
+ }finally{await app?.close();clean(dir)}
+});

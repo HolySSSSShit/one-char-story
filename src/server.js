@@ -9,14 +9,16 @@ import {WebSocketServer,WebSocket} from 'ws';
 import {openDatabase} from './database.js';
 import {loadConfig} from './config.js';
 import {dispatchAction,playerSession,readSnapshot,forPlayer} from './game-service.js';
+import {roomAccess,roomList,createRoom,joinRoom,updateRoom,siteSettings,isAdmin} from './rooms.js';
 
 const security={
  'X-Content-Type-Options':'nosniff', 'Referrer-Policy':'same-origin',
  'Content-Security-Policy':"default-src 'self'; script-src 'self'; style-src 'self'; connect-src 'self' wss: ws:; img-src 'self' data: blob:; base-uri 'none'; frame-ancestors 'self' https://modelscope.cn https://www.modelscope.cn; form-action 'self'"
 };
 const assetTypes={'.html':'text/html; charset=utf-8','.js':'text/javascript; charset=utf-8','.css':'text/css; charset=utf-8','.txt':'text/plain; charset=utf-8'};
-const files={'/':'index.html','/index.html':'index.html','/god':'god.html','/god.html':'god.html','/god.js':'god.js','/app.js':'app.js','/style.css':'style.css','/share-image.js':'share-image.js','/qr-code.js':'qr-code.js','/qr-code-licenses.txt':'qr-code-licenses.txt'};
-const routes={'/api/state':'/state','/api/turn':'/turn','/api/title':'/title','/api/god/new':'/new','/api/god/append':'/append','/api/god/settings':'/settings'};
+const files={'/':'index.html','/index.html':'index.html','/room.html':'room.html','/lobby.js':'lobby.js','/god':'god.html','/god.html':'god.html','/god.js':'god.js','/app.js':'app.js','/style.css':'style.css','/share-image.js':'share-image.js','/qr-code.js':'qr-code.js','/qr-code-licenses.txt':'qr-code-licenses.txt'};
+const routes={'/api/state':'/state','/api/turn':'/turn','/api/title':'/title','/api/god/new':'/new','/api/rooms/new':'/room-new','/api/god/append':'/append','/api/god/settings':'/settings'};
+const roomRoutes={'/api/rooms':'list','/api/rooms/create':'create','/api/rooms/join':'join','/api/rooms/settings':'roomSettings','/api/god/overview':'overview','/api/god/site':'siteSettings','/api/god/history':'history'};
 function jsonResponse(body,status){return new Response(JSON.stringify(body),{status,headers:{'Content-Type':'application/json; charset=utf-8','Cache-Control':'no-store'}})}
 async function bodyOf(request,limit=4096,binary=false){
  if(Number(request.headers['content-length'])>limit){request.resume();throw Object.assign(Error('提交内容太长。'),{status:413})}
@@ -29,6 +31,9 @@ export function createGameServer(config){
  const origin=new URL(config.origin).origin;if(origin!==config.origin)throw Error('站点来源不正确。');
  const persistence=new SnapshotStore({directory:config.snapshotDir,runtimeFile:config.dbFile,fault:config.persistenceFault});persistence.recover();
  let db=openDatabase(config.dbFile);const env={DB:db,SESSION_SECRET:config.sessionSecret,ADMIN_KEY:config.adminKey};
+ const activity=new Map();
+ function statistics(){const now=Date.now(),connected=new Set(),onlineRooms=new Set();for(const ws of wss.clients)if(ws.readyState===WebSocket.OPEN){connected.add(ws.player);onlineRooms.add(ws.roomId)}const active=[...activity.values()].filter(t=>now-t<15*60*1000).length;return {rooms:db.prepare('SELECT count(*) total,sum(visibility=\'public\') public,sum(visibility=\'private\') private,sum(state=\'paused\') paused,sum(state=\'closed\') closed FROM rooms').first(),games:db.prepare("SELECT count(*) total,sum(status='closed') completed,sum(count) characters FROM games").first(),turns:db.prepare('SELECT count(*) total,count(DISTINCT player) players FROM turns').first(),activeRooms:active,onlineRooms:onlineRooms.size,onlineBrowsers:connected.size,activityWindowMinutes:15,activitySince:startedAt};}
+ const startedAt=Date.now();
  const imported=()=>Boolean(db.prepare('SELECT source_hash FROM migration_state WHERE id=1').first());
  const needsImport=()=>Boolean(config.requireImport&&!imported());
  function admin(req){const value=req.headers['x-admin-key'];if(typeof value!=='string')return false;const a=Buffer.from(value),b=Buffer.from(config.adminKey);return a.length===b.length&&timingSafeEqual(a,b)}
@@ -36,7 +41,7 @@ export function createGameServer(config){
   const hash=digest(bytes),existing=db.prepare('SELECT source_hash FROM migration_state WHERE id=1').first();
   if(existing){if(existing.source_hash===hash){await persistence.save(db);return {imported:true,duplicate:true,...validateRecords(db.connection)}}throw Object.assign(Error('已导入过数据，拒绝覆盖现有库。'),{status:409})}
   const games=db.prepare('SELECT count(*) n FROM games').first().n,turns=db.prepare('SELECT count(*) n FROM turns').first().n,current=db.prepare('SELECT count FROM games WHERE is_current=1').first();
-  if(games!==1||turns!==0||current?.count!==0)throw Object.assign(Error('新站已有内容，拒绝覆盖。'),{status:409});
+  if(games!==1||turns!==0||current?.count!==0||db.prepare('SELECT count(*) n FROM rooms').first().n!==1)throw Object.assign(Error('新站已有内容，拒绝覆盖。'),{status:409});
   if(bytes.subarray(0,16).toString('binary')!=='SQLite format 3\0')throw Object.assign(Error('请上传经过转换的 SQLite 迁移文件。'),{status:400});
   const id=randomUUID(),source=join(dirname(config.dbFile),'upload-'+id+'.sqlite'),target=join(dirname(config.dbFile),'import-'+id+'.sqlite');
   let report;try{writeFileSync(source,bytes,{flag:'wx',mode:0o600});report=canonicalizeImport(source,target,hash)}catch(e){e.status=400;throw e}finally{if(existsSync(source))unlinkSync(source)}
@@ -49,7 +54,7 @@ export function createGameServer(config){
  let tail=Promise.resolve(),closing=false;
  const enqueue=fn=>{const result=tail.then(fn);tail=result.catch(()=>{});return result};
  const wss=new WebSocketServer({noServer:true,maxPayload:1024,perMessageDeflate:false});
- async function broadcast(){const snapshot=await readSnapshot(env);if(!snapshot)return;for(const client of wss.clients){if(client.readyState!==WebSocket.OPEN)continue;try{if(client.bufferedAmount>256*1024){client.close(1013,'Slow connection');continue}client.send(JSON.stringify({type:'state',...forPlayer(snapshot,client.player)}))}catch{client.terminate()}}}
+ async function broadcast(){const snapshots=new Map();for(const client of wss.clients){if(client.readyState!==WebSocket.OPEN)continue;try{roomAccess(env,client.roomId,client.player);if(client.bufferedAmount>256*1024){client.close(1013,'Slow connection');continue}if(!snapshots.has(client.roomId))snapshots.set(client.roomId,await readSnapshot(env,null,client.roomId));const snapshot=snapshots.get(client.roomId);if(snapshot)client.send(JSON.stringify({type:'state',...forPlayer(snapshot,client.player,env)}))}catch{client.close(1008,'Room access revoked')}}}
  async function send(response,res,cookie,head=false){const h={...security,...Object.fromEntries(response.headers)};if(cookie)h['Set-Cookie']=cookie;res.writeHead(response.status,h);res.end(head?undefined:Buffer.from(await response.arrayBuffer()))}
  const server=http.createServer(async(req,res)=>{
   try{
@@ -59,12 +64,13 @@ export function createGameServer(config){
    if(url.pathname==='/healthz'&&req.method==='GET'){const ok=!persistence.lastError;await send(jsonResponse({ok,requiresImport:needsImport()},ok?200:503),res);return}
    if(!url.pathname.startsWith('/api/')){
     if(!['GET','HEAD'].includes(req.method)){await send(jsonResponse({message:'请求方法不正确。'},405),res);return}
-    const asset=assets.get(url.pathname);if(!asset){await send(jsonResponse({message:'页面不存在。'},404),res);return}
+    const roomPage=/^\/(?:room|invite)\/[A-Za-z0-9_-]{1,80}$/.test(url.pathname);
+    const asset=assets.get(roomPage?'/room.html':url.pathname);if(!asset){await send(jsonResponse({message:'页面不存在。'},404),res);return}
     res.writeHead(200,{...security,'Content-Type':asset.type,'Cache-Control':'no-cache'});res.end(req.method==='HEAD'?undefined:asset.body);return;
    }
-   const action=routes[url.pathname],isImport=url.pathname==='/api/god/import',isStorage=url.pathname==='/api/god/storage';
-   if(!action&&!isImport&&!isStorage){await send(jsonResponse({message:'接口不存在。'},404),res);return}
-   if(req.method!==(action==='/state'?'GET':'POST')){await send(jsonResponse({message:'请求方法不正确。'},405),res);return}
+   const action=routes[url.pathname],roomAction=roomRoutes[url.pathname],isImport=url.pathname==='/api/god/import',isStorage=url.pathname==='/api/god/storage';
+   if(!action&&!roomAction&&!isImport&&!isStorage){await send(jsonResponse({message:'接口不存在。'},404),res);return}
+   if(req.method!==(action==='/state'||roomAction==='list'?'GET':'POST')){await send(jsonResponse({message:'请求方法不正确。'},405),res);return}
    if(req.method==='POST'){
     if(req.headers.origin!==origin){await send(jsonResponse({message:'请从游戏页面提交。'},403),res);req.resume();return}
     if(!req.headers['content-type']?.toLowerCase().startsWith(isImport?'application/octet-stream':'application/json')){await send(jsonResponse({message:'需要 JSON 格式。'},415),res);req.resume();return}
@@ -75,10 +81,26 @@ export function createGameServer(config){
     await enqueue(()=>persistence.save(db));await send(jsonResponse({storage:persistence.status(),requiresImport:needsImport(),records:validateRecords(db.connection)},200),res);req.resume();return;
    }
    if(action==='/state'&&url.searchParams.get('game')?.length>80){await send(jsonResponse({message:'故事编号无效。'},400),res);return}
-   const body=req.method==='POST'?await bodyOf(req):undefined;
-   const request=new Request(origin+action+url.search,{method:req.method,headers:req.headers,body});
+   const body=req.method==='POST'?await bodyOf(req,roomAction?16384:4096):undefined;
+   const request=new Request(origin+(action||url.pathname)+url.search,{method:req.method,headers:req.headers,body});
    const session=await playerSession(request,env);
-   const response=await enqueue(async()=>{await persistence.save(db);if(needsImport())return jsonResponse({message:'站点正在迁移，导入原有数据后才开放接龙。'},503);return dispatchAction(request,env,session.id,async()=>{await persistence.save(db);await broadcast()})});
+   const response=await enqueue(async()=>{
+    await persistence.save(db);if(needsImport())return jsonResponse({message:'站点正在迁移，导入原有数据后才开放接龙。'},503);
+    if(roomAction){
+     let b={};if(body){try{b=JSON.parse(body);if(!b||typeof b!=='object'||Array.isArray(b))throw Error()}catch{throw Object.assign(Error('提交格式不正确。'),{status:400})}}
+     const administrator=isAdmin(request,env);let result;
+     if(roomAction==='list')result=roomList(env,session.id);
+     if(roomAction==='create')result=createRoom(env,session.id,b,administrator);
+     if(roomAction==='join')result=joinRoom(env,session.id,b);
+     if(roomAction==='roomSettings')result=updateRoom(env,session.id,b,administrator);
+     if(roomAction==='overview'){if(!administrator)return jsonResponse({message:'控场密码不正确。'},401);result={...roomList(env,session.id,true),configuration:siteSettings(env,request),statistics:statistics()}}
+     if(roomAction==='siteSettings')result=siteSettings(env,request,b);
+     if(roomAction==='history'){if(!administrator)return jsonResponse({message:'控场密码不正确。'},401);roomAccess(env,b.roomId,session.id,true);const cursor=b.cursor??Number.MAX_SAFE_INTEGER;if(!Number.isSafeInteger(cursor)||cursor<1)return jsonResponse({message:'分页参数无效。'},400);const rows=db.prepare('SELECT rowid AS sequence,id,title,count,capacity,status FROM games WHERE room_id=? AND rowid<? ORDER BY rowid DESC LIMIT 101').bind(b.roomId,cursor).all().results;result={games:rows.slice(0,100),nextCursor:rows.length>100?rows[99].sequence:null};}
+     await persistence.save(db);if(!['list','overview','history'].includes(roomAction))await broadcast();return jsonResponse(result,200);
+    }
+    const response=await dispatchAction(request,env,session.id,async()=>{await persistence.save(db);await broadcast()});
+    if(response.ok&&!isAdmin(request,env)){let roomId=url.searchParams.get('room')||'lobby';if(body){try{roomId=JSON.parse(body).roomId||'lobby'}catch{}}activity.set(roomId,Date.now())}return response;
+   });
    await send(response,res,session.cookie);
   }catch(e){console.error('request_error',e.message);if(!res.headersSent)await send(jsonResponse({message:e.status?e.message:'暂时没有连接上，请稍后重试。'},e.status||503),res);else res.end()}
  });
@@ -93,14 +115,15 @@ export function createGameServer(config){
    if(wss.clients.size>=1000)return reject(socket,429,'Too Many Connections');
    const session=await playerSession(new Request(origin+'/ws',{headers:req.headers}),env);
    await persistence.save(db);if(needsImport())return reject(socket,503,'Migration Pending');
-   const snapshot=await readSnapshot(env);
+   const roomId=url.searchParams.get('room')||'lobby';try{roomAccess(env,roomId,session.id)}catch{return reject(socket,403,'Forbidden')}
+   const snapshot=await readSnapshot(env,null,roomId);
    req.sessionCookie=session.cookie;
    wss.handleUpgrade(req,socket,head,ws=>{
-    ws.player=session.id;ws.alive=true;
+    ws.player=session.id;ws.roomId=roomId;ws.alive=true;activity.set(roomId,Date.now());
     ws.on('pong',()=>{ws.alive=true});
-    ws.on('message',data=>{if(data.toString()==='ping'){ws.alive=true;ws.send('pong')}else ws.close(1008,'Only story updates')});
+    ws.on('message',data=>{if(data.toString()==='ping'){ws.alive=true;activity.set(roomId,Date.now());ws.send('pong')}else ws.close(1008,'Only story updates')});
     ws.on('error',()=>{});
-    if(snapshot)ws.send(JSON.stringify({type:'state',...forPlayer(snapshot,session.id)}));
+    if(snapshot)ws.send(JSON.stringify({type:'state',...forPlayer(snapshot,session.id,env)}));
    });
   }).catch(e=>{console.error('upgrade_error',e.message);if(!socket.destroyed)reject(socket,503,'Unavailable')});
  });

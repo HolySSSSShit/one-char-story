@@ -1,0 +1,6 @@
+import {test} from 'node:test';import assert from 'node:assert/strict';import vm from 'node:vm';import {readFileSync} from 'node:fs';
+test('share image QR preserves public room and private invitation paths',async()=>{
+ const labels=[],encoded=[];const ctx=new Proxy({measureText:t=>({width:Array.from(t).length*20})},{get(target,key){return key in target?target[key]:key==='fillText'?(text)=>labels.push(text):()=>{}}});
+ const context={console,TextEncoder,Uint8Array,document:{fonts:{ready:Promise.resolve()},createElement:()=>({getContext:()=>ctx,toBlob(fn){fn(new Blob(['image']))}})},URL,Blob};vm.createContext(context);vm.runInContext(readFileSync(new URL('../public/qr-code.js',import.meta.url),'utf8'),context);const actual=context.createShareQr;context.createShareQr=url=>{encoded.push(url);const qr=actual(url);assert(qr.size>0);return qr};vm.runInContext(readFileSync(new URL('../public/share-image.js',import.meta.url),'utf8'),context);
+ for(const path of ['/room/48597067-5789-4dbe-b187-bba33e57ee1c','/invite/2DO3gSRa9r6fz9XlMZDQfGnqk_rMCKtY']){const url='https://story.example.com'+path;await context.renderShareImage({title:'房间测试',text:'故事'.repeat(5),from:1,to:10,url,maxChars:4,totalChars:200});assert.equal(encoded.at(-1),url)}assert(labels.some(x=>x==='200字限字作文 · 每人每次1～4字'));assert(labels.some(x=>x==='10字片段 / 集体创作现场'));
+});

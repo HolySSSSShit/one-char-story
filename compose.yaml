@@ -1,0 +1,27 @@
+services:
+  app:
+    build: .
+    restart: unless-stopped
+    ports:
+      - "${BIND_ADDRESS:-127.0.0.1}:${PORT:-7860}:7860"
+    environment:
+      NODE_ENV: production
+      PORT: "7860"
+      PUBLIC_ORIGIN: "${PUBLIC_ORIGIN:-http://localhost:7860}"
+      DB_PATH: /tmp/one-char-game/game.sqlite
+      SNAPSHOT_DIR: /mnt/workspace/one-char-game
+      REQUIRE_IMPORT: "${REQUIRE_IMPORT:-false}"
+      ADMIN_KEY_FILE: /run/secrets/admin_key
+      SESSION_SECRET_FILE: /run/secrets/session_secret
+    secrets:
+      - admin_key
+      - session_secret
+    volumes:
+      - story-snapshots:/mnt/workspace/one-char-game
+secrets:
+  admin_key:
+    file: ./secrets/admin_key
+  session_secret:
+    file: ./secrets/session_secret
+volumes:
+  story-snapshots:

@@ -1,0 +1,12 @@
+node_modules
+.git
+.env
+secrets
+data
+runtime
+snapshots
+test
+*.sqlite*
+*.db
+*.zip
+*.log

@@ -1,5 +1,5 @@
 // Purely local export: no screenshots, remote images, or upload service required.
-globalThis.renderShareImage=async function({title,text,from,to,url,maxChars=10,totalChars=500}){
+globalThis.renderShareImage=async function({title,text,from,to,url,maxChars=10,totalChars=500,siteName='一字接龙'}){
  if(document.fonts?.ready)await document.fonts.ready;
  const gameUrl=new URL(url).origin+new URL(url).pathname;
  const qr=createShareQr(gameUrl);
@@ -13,7 +13,7 @@ globalThis.renderShareImage=async function({title,text,from,to,url,maxChars=10,t
  const bodyTop=350+titleLines.length*51,paperBottom=Math.max(820,bodyTop+textLines.length*82+72);
  canvas.height=paperBottom+340;
  ctx.fillStyle='#1c1d25';ctx.fillRect(0,0,canvas.width,canvas.height);
- ctx.fillStyle='#f4f5ee';ctx.font='800 48px '+font;ctx.fillText('一字接龙',70,99);
+ ctx.fillStyle='#f4f5ee';ctx.font='800 48px '+font;ctx.fillText(siteName,70,99,660);
  ctx.fillStyle='#aeb3bc';ctx.font='25px '+font;ctx.fillText(totalChars+'字限字作文 · 每人每次1～'+maxChars+'字',72,147);
  ctx.save();ctx.translate(890,95);ctx.rotate(0.09);round(-105,-43,210,65,7,'#e8ff8e');ctx.fillStyle='#292c26';ctx.font='600 31px '+font;ctx.textAlign='center';ctx.fillText('歪一下？',0,0);ctx.restore();
  round(61,204,966,paperBottom-195,24,'#a58ec13b');round(54,196,966,paperBottom-196,22,'#f4f5ee');
